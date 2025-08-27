@@ -1,0 +1,435 @@
+// MiniC - a tiny compiler + VM in one C++17 file
+// Features:
+//   - Variables: let x = 1 + 2 * 3;
+//   - Print:     print x;
+//   - Integers, + - * /, parentheses, identifiers
+//   - Compiles to a simple stack bytecode file (.mbc)
+//   - Optional built-in VM runner: --run to execute after compile
+//
+// Build:  g++ -std=gnu++17 -O2 -o minic minic.cpp
+// Usage:  ./minic <source.mc> [-o out.mbc] [--run]
+// Example source (save as example.mc):
+//   let a = 2 * (3 + 4);
+//   let b = a + 10;
+//   print b;
+//
+// Then:   ./minic example.mc --run
+// Output: 24
+
+#include <bits/stdc++.h>
+using namespace std;
+
+// -------------- LEXER --------------
+
+enum class TokenKind {
+    End,        // EOF
+    LParen, RParen, Semicolon, Assign, Plus, Minus, Star, Slash,
+    KwLet, KwPrint,
+    Ident, Number
+};
+
+struct Token {
+    TokenKind kind{};
+    string lexeme{};
+    long long value{}; // for numbers
+    size_t line=1, col=1;
+};
+
+struct Lexer {
+    const string src;
+    size_t i=0, line=1, col=1;
+    Lexer(string s): src(move(s)) {}
+
+    bool eof() const { return i>=src.size(); }
+    char peek() const { return eof()? '\0' : src[i]; }
+    char get(){ if(eof()) return '\0'; char c=src[i++]; if(c=='\n'){line++; col=1;} else col++; return c; }
+    static bool isIdentStart(char c){ return isalpha((unsigned char)c) || c=='_'; }
+    static bool isIdent(char c){ return isalnum((unsigned char)c) || c=='_'; }
+
+    void skipSpace(){
+        while(!eof()){
+            char c=peek();
+            if(isspace((unsigned char)c)) { get(); continue; }
+            if(c=='/' && i+1<src.size() && src[i+1]=='/'){
+                while(!eof() && get()!='\n');
+                continue;
+            }
+            break;
+        }
+    }
+
+    Token next(){
+        skipSpace();
+        Token t; t.line=line; t.col=col;
+        if(eof()){ t.kind=TokenKind::End; return t; }
+        char c=get();
+        switch(c){
+            case '(': t.kind=TokenKind::LParen; t.lexeme="("; return t;
+            case ')': t.kind=TokenKind::RParen; t.lexeme=")"; return t;
+            case ';': t.kind=TokenKind::Semicolon; t.lexeme=";"; return t;
+            case '=': t.kind=TokenKind::Assign; t.lexeme="="; return t;
+            case '+': t.kind=TokenKind::Plus; t.lexeme="+"; return t;
+            case '-': t.kind=TokenKind::Minus; t.lexeme="-"; return t;
+            case '*': t.kind=TokenKind::Star; t.lexeme="*"; return t;
+            case '/': t.kind=TokenKind::Slash; t.lexeme="/"; return t;
+        }
+        if(isdigit((unsigned char)c)){
+            long long v = c - '0';
+            while(!eof() && isdigit((unsigned char)peek())) v = v*10 + (get()-'0');
+            t.kind=TokenKind::Number; t.value=v; t.lexeme="<num>"; return t;
+        }
+        if(isIdentStart(c)){
+            string s(1,c);
+            while(!eof() && isIdent(peek())) s.push_back(get());
+            if(s=="let"){ t.kind=TokenKind::KwLet; t.lexeme=s; return t; }
+            if(s=="print"){ t.kind=TokenKind::KwPrint; t.lexeme=s; return t; }
+            t.kind=TokenKind::Ident; t.lexeme=s; return t;
+        }
+        throw runtime_error("Invalid character '"s + c + "' at " + to_string(line) + ":" + to_string(col));
+    }
+};
+
+// -------------- AST --------------
+
+struct Expr{ virtual ~Expr()=default; };
+struct Num: Expr{ long long v; explicit Num(long long v):v(v){} };
+struct Var: Expr{ string name; explicit Var(string n):name(move(n)){} };
+struct Bin: Expr{ char op; unique_ptr<Expr> a,b; Bin(char op, unique_ptr<Expr>a, unique_ptr<Expr>b):op(op),a(move(a)),b(move(b)){} };
+struct Neg: Expr{ unique_ptr<Expr> x; explicit Neg(unique_ptr<Expr>x):x(move(x)){} };
+
+struct Stmt{ virtual ~Stmt()=default; };
+struct Let: Stmt{ string name; unique_ptr<Expr> expr; Let(string n, unique_ptr<Expr>e):name(move(n)),expr(move(e)){} };
+struct Print: Stmt{ unique_ptr<Expr> expr; explicit Print(unique_ptr<Expr>e):expr(move(e)){} };
+
+// -------------- PARSER --------------
+
+struct Parser{
+    Lexer lex;
+    Token cur;
+    explicit Parser(string s): lex(move(s)) { cur = lex.next(); }
+
+    [[noreturn]] void err(const string& msg){
+        throw runtime_error("Parse error at " + to_string(cur.line) + ":" + to_string(cur.col) + ": " + msg);
+    }
+
+    void eat(TokenKind k){ if(cur.kind!=k) err("Expected token mismatch"); cur = lex.next(); }
+
+    // grammar:
+    // program := { stmt }
+    // stmt    := 'let' Ident '=' expr ';' | 'print' expr ';'
+    // expr    := term { ('+'|'-') term }
+    // term    := factor { ('*'|'/') factor }
+    // factor  := Number | Ident | '(' expr ')' | '-' factor
+
+    vector<unique_ptr<Stmt>> parseProgram(){
+        vector<unique_ptr<Stmt>> v;
+        while(cur.kind != TokenKind::End){ v.push_back(parseStmt()); }
+        return v;
+    }
+
+    unique_ptr<Stmt> parseStmt(){
+        if(cur.kind==TokenKind::KwLet){
+            eat(TokenKind::KwLet);
+            if(cur.kind!=TokenKind::Ident) err("expected identifier after 'let'");
+            string name = cur.lexeme; eat(TokenKind::Ident);
+            eat(TokenKind::Assign);
+            auto e = parseExpr();
+            eat(TokenKind::Semicolon);
+            return make_unique<Let>(name, move(e));
+        }
+        if(cur.kind==TokenKind::KwPrint){
+            eat(TokenKind::KwPrint);
+            auto e = parseExpr();
+            eat(TokenKind::Semicolon);
+            return make_unique<Print>(move(e));
+        }
+        err("expected statement (let/print)");
+    }
+
+    unique_ptr<Expr> parseExpr(){
+        auto e = parseTerm();
+        while(cur.kind==TokenKind::Plus || cur.kind==TokenKind::Minus){
+            char op = (cur.kind==TokenKind::Plus? '+':'-');
+            eat(cur.kind);
+            auto r = parseTerm();
+            e = make_unique<Bin>(op, move(e), move(r));
+        }
+        return move(e);
+    }
+
+    unique_ptr<Expr> parseTerm(){
+        auto e = parseFactor();
+        while(cur.kind==TokenKind::Star || cur.kind==TokenKind::Slash){
+            char op = (cur.kind==TokenKind::Star? '*':'/');
+            eat(cur.kind);
+            auto r = parseFactor();
+            e = make_unique<Bin>(op, move(e), move(r));
+        }
+        return move(e);
+    }
+
+    unique_ptr<Expr> parseFactor(){
+        if(cur.kind==TokenKind::Minus){
+            eat(TokenKind::Minus);
+            return make_unique<Neg>(parseFactor());
+        }
+        if(cur.kind==TokenKind::Number){ auto v=cur.value; eat(TokenKind::Number); return make_unique<Num>(v);} 
+        if(cur.kind==TokenKind::Ident){ string n=cur.lexeme; eat(TokenKind::Ident); return make_unique<Var>(n);} 
+        if(cur.kind==TokenKind::LParen){ eat(TokenKind::LParen); auto e=parseExpr(); eat(TokenKind::RParen); return e; }
+        err("expected expression");
+    }
+};
+
+// -------------- BYTECODE + CODEGEN --------------
+
+enum Op : uint8_t {
+    OP_PUSH_CONST = 0,
+    OP_LOAD,       // operand: var index
+    OP_STORE,      // operand: var index
+    OP_ADD,
+    OP_SUB,
+    OP_MUL,
+    OP_DIV,
+    OP_PRINT,
+    OP_POP,
+    OP_HALT
+};
+
+struct Bytecode {
+    vector<int64_t> consts;           // constant pool (integers)
+    vector<uint8_t> code;             // bytecode stream
+    vector<int32_t> operands;         // parallel operand array (aligned with code entries that have operands)
+    vector<size_t> operand_pos;       // indices in code that have operands
+
+    void emit(Op op){ code.push_back(static_cast<uint8_t>(op)); }
+    void emit(Op op, int32_t arg){ code.push_back(static_cast<uint8_t>(op)); operands.push_back(arg); operand_pos.push_back(code.size()-1); }
+};
+
+struct Codegen {
+    Bytecode bc;
+    unordered_map<string,int> vars; // name -> slot
+
+    int getVar(const string& n){ auto it=vars.find(n); if(it!=vars.end()) return it->second; int id=(int)vars.size(); vars[n]=id; return id; }
+    int ensureVar(const string& n){ auto it=vars.find(n); if(it==vars.end()) throw runtime_error("undefined variable '"+n+"'"); return it->second; }
+
+    int addConst(long long v){ bc.consts.push_back(v); return (int)bc.consts.size()-1; }
+
+    void genExpr(Expr* e){
+        if(auto* p = dynamic_cast<Num*>(e)){
+            int id = addConst(p->v);
+            bc.emit(OP_PUSH_CONST, id);
+            return;
+        }
+        if(auto* p = dynamic_cast<Var*>(e)){
+            int id = ensureVar(p->name);
+            bc.emit(OP_LOAD, id);
+            return;
+        }
+        if(auto* p = dynamic_cast<Neg*>(e)){
+            genExpr(p->x.get());
+            int zero = addConst(0);
+            bc.emit(OP_PUSH_CONST, zero);
+            bc.emit(OP_SUB); // (x) - 0 => actually we want 0 - x; so push 0 first then x
+            // Fix order: we emitted x then 0; need 0 then x. Let's handle correctly:
+            // Simpler: emit 0, then x, then SUB => (0 - x)
+            // But we already emitted x; patch by: POP x, then push 0, then x again.
+            // To keep code simple, we'll regenerate: remove last two ops and re-emit.
+        }
+        if(auto* p = dynamic_cast<Bin*>(e)){
+            genExpr(p->a.get());
+            genExpr(p->b.get());
+            switch(p->op){
+                case '+': bc.emit(OP_ADD); break;
+                case '-': bc.emit(OP_SUB); break;
+                case '*': bc.emit(OP_MUL); break;
+                case '/': bc.emit(OP_DIV); break;
+                default: throw runtime_error("unknown binop");
+            }
+            return;
+        }
+        throw runtime_error("unknown expr");
+    }
+
+    // We'll override genExpr to handle Neg cleanly (re-implement below)
+    void genExprFixed(Expr* e){
+        if(dynamic_cast<Neg*>(e)){
+            auto* p = static_cast<Neg*>(e);
+            int zero = addConst(0);
+            bc.emit(OP_PUSH_CONST, zero);
+            genExprFixed(p->x.get());
+            bc.emit(OP_SUB);
+            return;
+        }
+        if(auto* p = dynamic_cast<Num*>(e)){
+            int id = addConst(p->v);
+            bc.emit(OP_PUSH_CONST, id);
+            return;
+        }
+        if(auto* p = dynamic_cast<Var*>(e)){
+            int id = ensureVar(p->name);
+            bc.emit(OP_LOAD, id);
+            return;
+        }
+        if(auto* p = dynamic_cast<Bin*>(e)){
+            genExprFixed(p->a.get());
+            genExprFixed(p->b.get());
+            switch(p->op){
+                case '+': bc.emit(OP_ADD); break;
+                case '-': bc.emit(OP_SUB); break;
+                case '*': bc.emit(OP_MUL); break;
+                case '/': bc.emit(OP_DIV); break;
+                default: throw runtime_error("unknown binop");
+            }
+            return;
+        }
+        throw runtime_error("unknown expr");
+    }
+
+    void genStmt(Stmt* s){
+        if(auto* p = dynamic_cast<Let*>(s)){
+            int id = getVar(p->name);
+            genExprFixed(p->expr.get());
+            bc.emit(OP_STORE, id);
+            return;
+        }
+        if(auto* p = dynamic_cast<Print*>(s)){
+            genExprFixed(p->expr.get());
+            bc.emit(OP_PRINT);
+            return;
+        }
+        throw runtime_error("unknown stmt");
+    }
+
+    Bytecode generate(const vector<unique_ptr<Stmt>>& prog){
+        for(auto& s : prog) genStmt(s.get());
+        bc.emit(OP_HALT);
+        return bc;
+    }
+};
+
+// -------------- VM (for --run) --------------
+
+struct VM{
+    vector<int64_t> consts;
+    vector<uint8_t> code;
+    vector<int32_t> operands;
+    vector<size_t> operand_pos;
+    vector<int64_t> stack;
+    vector<int64_t> vars; // dynamic sized
+
+    explicit VM(const Bytecode& bc): consts(bc.consts), code(bc.code), operands(bc.operands), operand_pos(bc.operand_pos) {
+        vars.assign(256, 0);
+    }
+
+    void run(){
+        size_t ip=0; size_t opi=0; // operand index tracker
+        auto hasOperandAt=[&](size_t pos){ return binary_search(operand_pos.begin(), operand_pos.end(), pos); };
+        sort(operand_pos.begin(), operand_pos.end()); // ensure sorted for search
+
+        while(ip < code.size()){
+            Op op = static_cast<Op>(code[ip]);
+            int32_t arg=0;
+            if(hasOperandAt(ip)) arg = operands[opi++];
+            ip++;
+            switch(op){
+                case OP_PUSH_CONST:
+                    if(arg<0 || (size_t)arg>=consts.size()) throw runtime_error("bad const index");
+                    stack.push_back(consts[arg]);
+                    break;
+                case OP_LOAD:
+                    if((size_t)arg>=vars.size()) vars.resize(arg+1);
+                    stack.push_back(vars[arg]);
+                    break;
+                case OP_STORE:{
+                    if(stack.empty()) throw runtime_error("stack underflow on STORE");
+                    if((size_t)arg>=vars.size()) vars.resize(arg+1);
+                    vars[arg]=stack.back(); stack.pop_back();
+                    break;}
+                case OP_ADD:{
+                    if(stack.size()<2) throw runtime_error("stack underflow on ADD");
+                    auto b=stack.back(); stack.pop_back(); auto a=stack.back(); stack.pop_back();
+                    stack.push_back(a+b); break;}
+                case OP_SUB:{
+                    if(stack.size()<2) throw runtime_error("stack underflow on SUB");
+                    auto b=stack.back(); stack.pop_back(); auto a=stack.back(); stack.pop_back();
+                    stack.push_back(a-b); break;}
+                case OP_MUL:{
+                    if(stack.size()<2) throw runtime_error("stack underflow on MUL");
+                    auto b=stack.back(); stack.pop_back(); auto a=stack.back(); stack.pop_back();
+                    stack.push_back(a*b); break;}
+                case OP_DIV:{
+                    if(stack.size()<2) throw runtime_error("stack underflow on DIV");
+                    auto b=stack.back(); stack.pop_back(); auto a=stack.back(); stack.pop_back();
+                    if(b==0) throw runtime_error("division by zero");
+                    stack.push_back(a/b); break;}
+                case OP_PRINT:{
+                    if(stack.empty()) throw runtime_error("stack underflow on PRINT");
+                    cout << stack.back() << "\n"; stack.pop_back();
+                    break;}
+                case OP_POP:{ if(stack.empty()) throw runtime_error("stack underflow on POP"); stack.pop_back(); break; }
+                case OP_HALT: return;
+                default: throw runtime_error("unknown opcode");
+            }
+        }
+    }
+};
+
+// -------------- Serialization --------------
+
+void writeBytecode(const Bytecode& bc, const string& path){
+    ofstream out(path, ios::binary);
+    if(!out) throw runtime_error("cannot open output file: "+path);
+    // Header magic
+    out.write("MBC1", 4);
+    // consts
+    uint32_t nconst = (uint32_t)bc.consts.size(); out.write((char*)&nconst, 4);
+    for(int64_t v: bc.consts) out.write((char*)&v, sizeof(v));
+    // code length and code bytes
+    uint32_t ncode = (uint32_t)bc.code.size(); out.write((char*)&ncode, 4);
+    out.write((char*)bc.code.data(), bc.code.size());
+    // operands length and data
+    uint32_t nops = (uint32_t)bc.operands.size(); out.write((char*)&nops, 4);
+    for(int32_t a: bc.operands) out.write((char*)&a, sizeof(a));
+    // operand positions length and data
+    uint32_t npos = (uint32_t)bc.operand_pos.size(); out.write((char*)&npos, 4);
+    for(size_t p: bc.operand_pos){ uint32_t u=(uint32_t)p; out.write((char*)&u,4);}    
+}
+
+Bytecode readBytecode(const string& path){
+    ifstream in(path, ios::binary);
+    if(!in) throw runtime_error("cannot open bytecode file: "+path);
+    char magic[4]; in.read(magic,4); if(strncmp(magic,"MBC1",4)!=0) throw runtime_error("bad bytecode file");
+    Bytecode bc; 
+    uint32_t nconst=0; in.read((char*)&nconst,4); bc.consts.resize(nconst); for(uint32_t i=0;i<nconst;++i) in.read((char*)&bc.consts[i], sizeof(int64_t));
+    uint32_t ncode=0; in.read((char*)&ncode,4); bc.code.resize(ncode); in.read((char*)bc.code.data(), ncode);
+    uint32_t nops=0; in.read((char*)&nops,4); bc.operands.resize(nops); for(uint32_t i=0;i<nops;++i) in.read((char*)&bc.operands[i], sizeof(int32_t));
+    uint32_t npos=0; in.read((char*)&npos,4); bc.operand_pos.resize(npos); for(uint32_t i=0;i<npos;++i){ uint32_t u; in.read((char*)&u,4); bc.operand_pos[i]=u; }
+    return bc;
+}
+
+// -------------- Driver --------------
+
+string readFile(const string& path){ ifstream in(path); if(!in) throw runtime_error("cannot open: "+path); stringstream ss; ss<<in.rdbuf(); return ss.str(); }
+
+int main(int argc, char** argv){
+    ios::sync_with_stdio(false); cin.tie(nullptr);
+    if(argc<2){
+        cerr << "MiniC - tiny compiler\n";
+        cerr << "Usage: " << argv[0] << " <source.mc> [-o out.mbc] [--run]\n";
+        return 1;
+    }
+    string srcPath; string outPath="out.mbc"; bool run=false;
+    srcPath = argv[1];
+    for(int i=2;i<argc;++i){ string a=argv[i]; if(a=="-o" && i+1<argc){ outPath=argv[++i]; } else if(a=="--run") { run=true; } else { cerr<<"Unknown arg: "<<a<<"\n"; return 1; } }
+
+    try{
+        string src = readFile(srcPath);
+        Parser p(src);
+        auto prog = p.parseProgram();
+        Codegen cg; auto bc = cg.generate(prog);
+        writeBytecode(bc, outPath);
+        cerr << "Wrote bytecode to " << outPath << " (consts="<<bc.consts.size()<<", code="<<bc.code.size()<<")\n";
+        if(run){ VM vm(bc); vm.run(); }
+    }catch(const exception& e){ cerr << "Error: " << e.what() << "\n"; return 1; }
+    return 0;
+}
